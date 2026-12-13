@@ -18,6 +18,18 @@ inline void check(cudaError_t error, const char* operation) {
         throw MP_Exeption(std::string(operation) + ": " + cudaGetErrorString(error));
 }
 
+// Ten steps return to the same population bank. Each snapshot destination
+// needs its own captured pointers when downloads alternate between fields.
+struct TileGraph {
+    cudaGraphExec_t exec = nullptr;
+    LBE_T omega, temperature, gx, gy;
+
+    void clear() {
+        if (exec) cudaGraphExecDestroy(exec);
+        exec = nullptr;
+    }
+};
+
 struct Slab {
     int device, firstZ;
     Grid grid;
@@ -25,6 +37,7 @@ struct Slab {
     Fields fields = {};
     LBE_T* populationStorage = nullptr;
     LBE_T* fieldStorage = nullptr;
+    TileGraph graphs[2];
     Fields alternate = {};
     LBE_T* extra = nullptr;
     cudaStream_t copies = nullptr;
@@ -64,6 +77,7 @@ struct Slab {
 
     ~Slab() {
         if (cudaSetDevice(device) != cudaSuccess) return;
+        for (auto& graph : graphs) graph.clear();
         if (copies) cudaStreamDestroy(copies);
         if (extra) cudaFree(extra);
         if (stream) cudaStreamDestroy(stream);
@@ -139,17 +153,10 @@ public:
         constexpr int X = Walls ? 32 : 16, Y = Walls ? 8 : 6, Z = Walls ? 1 : 6;
         const int rows = domain.ny - (Walls ? 0 : 2);
         const int tilesY = (rows+Y-3)/(Y-2);
-        for (int i = 0; i < steps; ++i) {
-            if (!splitZ && domain.nz == Z+2 && tilesY <= 65535) {
-                Slab& s = *slabs.front();
-                const dim3 grid((domain.nx-2+X-3)/(X-2),tilesY);
-                tile<Walls,X,Y,Z><<<grid,dim3(X,Y,Z),0,s.stream>>>(
-                    s.grid,s.banks[bank],s.banks[bank^1],s.fields,omega,temperature,gx,gy,first,i==steps-1);
-                check(cudaGetLastError(), "launch D3Q19 tile");
-                bank ^= 1;
-                first = false;
-                continue;
-            }
+        if (!splitZ && domain.nz == Z+2 && tilesY <= 65535) {
+            const dim3 grid((domain.nx-2+X-3)/(X-2),tilesY);
+            tile_batch<X,Y,Z>(*slabs.front(),grid,steps,omega,temperature,gx,gy);
+        } else for (int i = 0; i < steps; ++i) {
             for (const auto& s : slabs) {
                 if (splitZ) check(cudaSetDevice(s->device), "select moments GPU");
                 if (flat) launch_moments<true>(*s,temperature,splitZ);
@@ -309,6 +316,47 @@ private:
             if (p) cudaHostUnregister(p);
             p = nullptr;
         }
+    }
+
+    template<int X, int Y, int Z>
+    void tile_batch(Slab& s, dim3 grid, int steps, LBE_T omega, LBE_T temperature, LBE_T gx, LBE_T gy) {
+        auto launch = [&] {
+            for (int i = 0; i < steps; ++i) {
+                const int src = bank ^ (i&1);
+                tile<Walls,X,Y,Z><<<grid,dim3(X,Y,Z),0,s.stream>>>(
+                    s.grid,s.banks[src],s.banks[src^1],s.fields,omega,temperature,gx,gy,first && i==0,i==steps-1);
+            }
+            return cudaGetLastError();
+        };
+        // Initialization reads independent ghosts. Capture only steady batches.
+        if (first || bank || steps != 10) {
+            check(launch(), "launch D3Q19 tiles");
+            bank ^= steps&1;
+            first = false;
+            return;
+        }
+        auto& cache = s.graphs[s.fields.rho == s.extra];
+        if (!cache.exec || cache.omega != omega || cache.temperature != temperature ||
+            cache.gx != gx || cache.gy != gy) {
+            cache.clear();
+            check(cudaStreamBeginCapture(s.stream,cudaStreamCaptureModeThreadLocal), "start tile capture");
+            cudaGraph_t graph = nullptr;
+            const auto launched = launch();
+            const auto end = cudaStreamEndCapture(s.stream,&graph);
+            if (launched != cudaSuccess || end != cudaSuccess) {
+                if (graph) cudaGraphDestroy(graph);
+                check(launched, "capture D3Q19 tiles");
+                check(end, "end tile capture");
+            }
+            const auto status = cudaGraphInstantiate(&cache.exec,graph,nullptr,nullptr,0);
+            cudaGraphDestroy(graph);
+            check(status, "instantiate tile graph");
+            cache.omega = omega;
+            cache.temperature = temperature;
+            cache.gx = gx;
+            cache.gy = gy;
+        }
+        check(cudaGraphLaunch(cache.exec,s.stream), "replay tile graph");
     }
 
     static dim3 blocks(Grid g) {
