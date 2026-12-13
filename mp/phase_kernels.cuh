@@ -95,9 +95,10 @@ __global__ void moments(Grid g, Populations src, Fields out, LBE_T temperature, 
             #pragma unroll
             for (int q = 1; q < 19; ++q) rho += f[q];
             out.rho[i] = rho;
-            out.ux[i] = (f[1]-f[3]+f[7]-f[8]-f[9]+f[10]+f[11]-f[13]+f[15]-f[17]) / rho;
-            out.uy[i] = (f[2]-f[4]+f[7]+f[8]-f[9]-f[10]+f[12]-f[14]+f[16]-f[18]) / rho;
-            out.uz[i] = (f[5]-f[6]+f[11]+f[12]+f[13]+f[14]-f[15]-f[16]-f[17]-f[18]) / rho;
+            const LBE_T invRho = 1/rho;
+            out.ux[i] = (f[1]-f[3]+f[7]-f[8]-f[9]+f[10]+f[11]-f[13]+f[15]-f[17]) * invRho;
+            out.uy[i] = (f[2]-f[4]+f[7]+f[8]-f[9]-f[10]+f[12]-f[14]+f[16]-f[18]) * invRho;
+            out.uz[i] = (f[5]-f[6]+f[11]+f[12]+f[13]+f[14]-f[15]-f[16]-f[17]-f[18]) * invRho;
             out.psi[i] = potential(rho, temperature);
         }
     }
@@ -134,9 +135,6 @@ __device__ __forceinline__ void equilibrium_polynomial(Velocity v, LBE_T (&eq)[1
     }
 }
 
-__device__ __forceinline__ double rounded_product(double a, double b) { return __dmul_rn(a,b); }
-__device__ __forceinline__ float rounded_product(float a, float b) { return __fmul_rn(a,b); }
-
 template<bool Walls, bool Flat>
 __global__ void collide(Grid g, Populations src, Populations dst, Fields fields, LBE_T omega,
                         LBE_T gx, LBE_T gy, bool first, bool splitZ) {
@@ -159,16 +157,12 @@ __global__ void collide(Grid g, Populations src, Populations dst, Fields fields,
             const LBE_T rho = fields.rho[i], psi = fields.psi[i];
             const Velocity u = {fields.ux[i], fields.uy[i], fields.uz[i]};
             Velocity du = gradient(fields.psi+i, neighbours);
-            if (Walls) {
-                // The archived fy buffer rounds gy*rho before the interaction force is added.
-                du.x = (gx + du.x*psi/3) / rho;
-                du.y = (rounded_product(gy,rho) + du.y*psi/3) / rho;
-                du.z = (du.z*psi/3) / rho;
-            } else {
-                du.x = du.x*psi / (rho*3);
-                du.y = du.y*psi / (rho*3);
-                du.z = du.z*psi / (rho*3);
-            }
+            const LBE_T invRho = 1/rho;
+            const LBE_T scale = psi*(LBE_T(1)/3)*invRho;
+            // gx is force per volume, whereas gy is acceleration.
+            du.x = du.x*scale + (Walls ? gx*invRho : 0);
+            du.y = du.y*scale + (Walls ? gy : 0);
+            du.z *= scale;
             const Velocity shifted = {u.x+du.x, u.y+du.y, u.z+du.z};
             equilibrium_polynomial(u, eq);
             equilibrium_polynomial(shifted, shiftedEq);
