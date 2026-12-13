@@ -3,8 +3,10 @@
 #include <mp/phase_output.h>
 #include <mp/h_array3d.h>
 #include <mp/phase_kernels.cuh>
+#include <mp/phase_stats.cuh>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -23,6 +25,7 @@ struct Slab {
     Fields fields = {};
     LBE_T* populationStorage = nullptr;
     LBE_T* fieldStorage = nullptr;
+    PhaseStats* partials = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t start = nullptr, stop = nullptr;
 
@@ -54,6 +57,7 @@ struct Slab {
         if (stop) cudaEventDestroy(stop);
         if (populationStorage) cudaFree(populationStorage);
         if (fieldStorage) cudaFree(fieldStorage);
+        if (partials) cudaFree(partials);
     }
 };
 
@@ -147,6 +151,27 @@ public:
             elapsed = std::max(elapsed,ms);
         }
         return elapsed;
+    }
+
+    PhaseStats stats() {
+        if (slabs.empty()) throw MP_Exeption("Call init before cuda_stats");
+        PhaseStats total = empty_stats();
+        for (auto& s : slabs) {
+            check(cudaSetDevice(s->device), "select statistics GPU");
+            if (!s->partials)
+                check(cudaMalloc(&s->partials,statsBlock*sizeof(PhaseStats)), "allocate statistics");
+            reduce_stats<Walls,false><<<statsBlock,statsBlock,0,s->stream>>>(s->grid,s->fields,s->partials);
+            check(cudaGetLastError(), "reduce phase fields");
+            reduce_stats<Walls,true><<<1,statsBlock,0,s->stream>>>(s->grid,s->fields,s->partials);
+            check(cudaGetLastError(), "reduce block statistics");
+            PhaseStats part;
+            check(cudaMemcpyAsync(&part,s->partials,sizeof(part),cudaMemcpyDeviceToHost,s->stream),
+                  "read phase statistics");
+            check(cudaStreamSynchronize(s->stream), "complete statistics");
+            total = CombineStats{}(total,part);
+        }
+        total.speed_max = std::sqrt(total.speed_max);
+        return total;
     }
 
     void download(h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux,

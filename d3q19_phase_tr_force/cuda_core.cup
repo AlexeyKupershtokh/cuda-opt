@@ -20,6 +20,10 @@ void init() {
     solver.reset(Nx,Ny,Nz,MP_parallel);
 }
 
+PhaseStats cuda_stats() {
+    return solver.stats();
+}
+
 void cuda_download(unsigned mask) {
     solver.download(rho,ux,uy,uz,mask);
 }

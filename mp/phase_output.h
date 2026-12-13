@@ -10,3 +10,9 @@ enum PhaseField : unsigned {
 extern "C" MP_EXPORT void cuda_download(unsigned mask);
 // Advance ten steps. Unselected host arrays retain their previous contents.
 extern "C" MP_EXPORT void cuda_calc_fields(unsigned mask);
+
+// Physical cells, including wall rows. Accumulate in double on every branch.
+struct PhaseStats {
+    double mass, rho_min, rho_max, speed_max;
+};
+extern "C" MP_EXPORT PhaseStats cuda_stats();
