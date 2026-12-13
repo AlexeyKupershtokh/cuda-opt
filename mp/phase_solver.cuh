@@ -1,6 +1,6 @@
 #pragma once
 
-#include <mp/mp.h>
+#include <mp/phase_output.h>
 #include <mp/h_array3d.h>
 #include <mp/phase_kernels.cuh>
 #include <algorithm>
@@ -150,9 +150,12 @@ public:
     }
 
     void download(h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux,
-                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz) {
+                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz, unsigned mask) {
+        if (!(mask & PHASE_ALL)) return;
+        if (slabs.empty()) throw MP_Exeption("Call init before cuda_download");
         h_Array3d<LBE_T>* outputs[] = {&rho,&ux,&uy,&uz};
         for (int n = 0; n < 4; ++n) {
+            if (!(mask & (1u << n))) { outputs[n] = nullptr; continue; }
             auto* h = outputs[n];
             if (h->Nx != domain.nx || h->Ny != domain.ny || h->Nz != domain.nz)
                 h->resize(domain.nx,domain.ny,domain.nz);
@@ -170,14 +173,17 @@ public:
             check(cudaSetDevice(s->device), "select output GPU");
             const LBE_T* src[] = {s->fields.rho,s->fields.ux,s->fields.uy,s->fields.uz};
             const size_t bytes = (s->grid.nz-2)*plane*sizeof(LBE_T);
-            for (int n = 0; n < 4; ++n)
+            for (int n = 0; n < 4; ++n) {
+                if (!outputs[n]) continue;
                 check(cudaMemcpyAsync(outputs[n]->p+s->firstZ*plane,src[n]+plane,bytes,
                                       cudaMemcpyDeviceToHost,s->stream),
                       "download D3Q19 field");
+            }
         }
         wait_all();
         // The public h_Array3d includes all faces, edges and corners for the GUI and file output.
         for (auto* h : outputs) {
+            if (!h) continue;
             for (int z = 1; z < domain.nz-1; ++z) {
                 LBE_T* layer = h->p+z*plane;
                 if (!Walls) {

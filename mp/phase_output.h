@@ -1,0 +1,12 @@
+#pragma once
+
+#include <mp/mp.h>
+
+enum PhaseField : unsigned {
+    PHASE_RHO = 1, PHASE_UX = 2, PHASE_UY = 4, PHASE_UZ = 8, PHASE_ALL = 15
+};
+
+// Download selected fields from the latest completed batch without advancing.
+extern "C" MP_EXPORT void cuda_download(unsigned mask);
+// Advance ten steps. Unselected host arrays retain their previous contents.
+extern "C" MP_EXPORT void cuda_calc_fields(unsigned mask);
