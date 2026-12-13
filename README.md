@@ -15,7 +15,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTUR
 cmake --build build
 ```
 
-The periodic example uses a 256Г—256Г—8 padded lattice, tau 0.6 and effective temperature 0.85. The wall example reads `ini` from the process working directory. Its stock padded lattice is 512Г—256Г—3, with tau 0.55 and gy 5e-6.
+The periodic example uses a 256×256×8 padded lattice, tau 0.6 and effective temperature 0.85. The wall example reads `ini` from the process working directory. Its stock padded lattice is 512×256×3, with tau 0.55 and gy 5e-6.
 
 `init()` resets the state. `cuda_calc()` advances ten iterations and downloads `rho`, `ux`, `uy`, `uz` once per call. Its CUDA-event timer excludes this download.
 
@@ -37,23 +37,23 @@ Compare a candidate library with the corrected archive FP64 library using Python
 git worktree add ../cuda-opt-reference 059e107
 cmake -S ../cuda-opt-reference -B reference -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build reference
-python tests/check_phase.py --case periodic --reference reference/d3q19_phase_tr/cuda_core.dll --candidate build/d3q19_phase_tr/cuda_core.dll
-python tests/check_phase.py --case walls --reference reference/d3q19_phase_tr_force/cuda_core.dll --candidate build/d3q19_phase_tr_force/cuda_core.dll
+python tests/check_phase.py --case periodic --reference reference/d3q19_phase_tr/cuda_core.dll --candidate build/d3q19_phase_tr/cuda_core.dll --fast-fp64
+python tests/check_phase.py --case walls --reference reference/d3q19_phase_tr_force/cuda_core.dll --candidate build/d3q19_phase_tr_force/cuda_core.dll --fast-fp64
 ```
 
 Use `--fast-fp64` to report rounding differences on fast-fp64 and `--same-fp32` to require equality against a separate FP32 library. The default compares two FP64 builds bitwise.
 
-The check covers all four macroscopic fields at 200, 1000 and 5000 iterations. A zero-error FP64 result must be bitwise equal. Device time is the median of 31 ten-step batches at iterations 1001вЂ“1310. Pass `--fp32` for a single-precision candidate and `--output result.json` to save samples and errors.
+The check covers all four macroscopic fields at 200, 1000 and 5000 iterations. A zero-error FP64 result must be bitwise equal. Device time is the median of 31 ten-step batches at iterations 1001–1310. Pass `--fp32` for a single-precision candidate and `--output result.json` to save samples and errors.
 
 On RTX 3070 with CUDA 12.6, the earlier FP64 checkpoint run at `3329250` measured 1.047 ms/step for periodic and 0.375 ms/step for walls. The paired corrected archive reference measured 2.732 and 2.009 ms/step. All four fields matched bitwise at 200, 1000 and 5000 steps.
 
 The current lossless build matched `3329250` bitwise at all three checkpoints. Median full-call times on RTX 3070 dropped from 1.148 to 1.064 ms/step (periodic) and 0.490 to 0.446 (walls). Kernel times were unchanged within 1%.
 
-Additional FP64 checks matched bitwise after 100 steps on a 64Г—32Г—7 wall lattice, a 35Г—19Г—5 wall lattice, and two logical Z slabs sharing one GPU. The last check exercises decomposition and halo ordering on the available RTX 3070.
+Additional FP64 checks matched bitwise after 100 steps on a 64×32×7 wall lattice, a 35×19×5 wall lattice, and two logical Z slabs sharing one GPU. The last check exercises decomposition and halo ordering on the available RTX 3070.
 
 ### fast-fp64
 
-This branch keeps the FP64 ABI. It shares reciprocal density across components and regroups the BGK and EDM terms. These changes alter rounding. Add `--fast-fp64` to both comparison commands above.
+This branch keeps the FP64 ABI. It shares reciprocal density across components and regroups the BGK and EDM terms. These changes alter rounding.
 
 Paired RTX 3070 measurements against `lossless` at `f2a1054`. Error is the relative L2 norm of density in fractions, excluding periodic ghosts.
 
