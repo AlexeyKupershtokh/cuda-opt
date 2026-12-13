@@ -81,6 +81,26 @@ __device__ __forceinline__ LBE_T potential(LBE_T rho, LBE_T temperature) {
     return sqrt(fabs(rho / 3 - LBE_T(0.02) * pressure));
 }
 
+__device__ __forceinline__ LBE_T density(const LBE_T (&f)[19]) {
+    LBE_T rho = f[0];
+    #pragma unroll
+    for (int q = 1; q < 19; ++q) rho += f[q];
+    return rho;
+}
+
+__device__ __forceinline__ Velocity velocity(const LBE_T (&f)[19], LBE_T rho) {
+    return {(f[1]-f[3]+f[7]-f[8]-f[9]+f[10]+f[11]-f[13]+f[15]-f[17]) / rho,
+            (f[2]-f[4]+f[7]+f[8]-f[9]-f[10]+f[12]-f[14]+f[16]-f[18]) / rho,
+            (f[5]-f[6]+f[11]+f[12]+f[13]+f[14]-f[15]-f[16]-f[17]-f[18]) / rho};
+}
+
+__device__ __forceinline__ void store(Fields out, int i, LBE_T rho, Velocity u) {
+    out.rho[i] = rho;
+    out.ux[i] = u.x;
+    out.uy[i] = u.y;
+    out.uz[i] = u.z;
+}
+
 template<bool Walls, bool Flat>
 __global__ void moments(Grid g, Populations src, Fields out, LBE_T temperature, bool first, bool splitZ) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x + 1;
@@ -91,13 +111,8 @@ __global__ void moments(Grid g, Populations src, Fields out, LBE_T temperature, 
             const int i = (z * g.ny + y) * g.nx + x;
             LBE_T f[19];
             pull(src, i, offsets<Walls, Flat>(g,x,y,z,first,splitZ), Walls && y == 0, Walls && y == g.ny-1, f);
-            LBE_T rho = f[0];
-            #pragma unroll
-            for (int q = 1; q < 19; ++q) rho += f[q];
-            out.rho[i] = rho;
-            out.ux[i] = (f[1]-f[3]+f[7]-f[8]-f[9]+f[10]+f[11]-f[13]+f[15]-f[17]) / rho;
-            out.uy[i] = (f[2]-f[4]+f[7]+f[8]-f[9]-f[10]+f[12]-f[14]+f[16]-f[18]) / rho;
-            out.uz[i] = (f[5]-f[6]+f[11]+f[12]+f[13]+f[14]-f[15]-f[16]-f[17]-f[18]) / rho;
+            const LBE_T rho = density(f);
+            store(out,i,rho,velocity(f,rho));
             out.psi[i] = potential(rho, temperature);
         }
     }
@@ -137,6 +152,31 @@ __device__ __forceinline__ void equilibrium_polynomial(Velocity v, LBE_T (&eq)[1
 __device__ __forceinline__ double rounded_product(double a, double b) { return __dmul_rn(a,b); }
 __device__ __forceinline__ float rounded_product(float a, float b) { return __fmul_rn(a,b); }
 
+template<bool Walls>
+__device__ __forceinline__ void relax(Populations dst, int i, const LBE_T (&f)[19], LBE_T rho,
+                                      Velocity u, LBE_T psi, Velocity du, LBE_T omega, LBE_T gx, LBE_T gy) {
+    LBE_T eq[19], shiftedEq[19];
+    if (Walls) {
+        // The archived fy buffer rounds gy*rho before the interaction force is added.
+        du.x = (gx + du.x*psi/3) / rho;
+        du.y = (rounded_product(gy,rho) + du.y*psi/3) / rho;
+        du.z = (du.z*psi/3) / rho;
+    } else {
+        du.x = du.x*psi / (rho*3);
+        du.y = du.y*psi / (rho*3);
+        du.z = du.z*psi / (rho*3);
+    }
+    const Velocity shifted = {u.x+du.x, u.y+du.y, u.z+du.z};
+    equilibrium_polynomial(u, eq);
+    equilibrium_polynomial(shifted, shiftedEq);
+    #pragma unroll
+    for (int q = 0; q < 19; ++q) {
+        const LBE_T mass = weight(q)*rho;
+        const LBE_T relaxed = f[q] + (mass*eq[q] - f[q])*omega;
+        dst.f[q][i] = relaxed + mass*(shiftedEq[q] - eq[q]);
+    }
+}
+
 template<bool Walls, bool Flat>
 __global__ void collide(Grid g, Populations src, Populations dst, Fields fields, LBE_T omega,
                         LBE_T gx, LBE_T gy, bool first, bool splitZ) {
@@ -154,32 +194,48 @@ __global__ void collide(Grid g, Populations src, Populations dst, Fields fields,
                 continue;
             }
             const Offsets neighbours = offsets<Walls, Flat>(g,x,y,z,false,splitZ);
-            LBE_T f[19], eq[19], shiftedEq[19];
+            LBE_T f[19];
             pull(src, i, first ? offsets<Walls, Flat>(g,x,y,z,true,splitZ) : neighbours, false, false, f);
             const LBE_T rho = fields.rho[i], psi = fields.psi[i];
             const Velocity u = {fields.ux[i], fields.uy[i], fields.uz[i]};
             Velocity du = gradient(fields.psi+i, neighbours);
-            if (Walls) {
-                // The archived fy buffer rounds gy*rho before the interaction force is added.
-                du.x = (gx + du.x*psi/3) / rho;
-                du.y = (rounded_product(gy,rho) + du.y*psi/3) / rho;
-                du.z = (du.z*psi/3) / rho;
-            } else {
-                du.x = du.x*psi / (rho*3);
-                du.y = du.y*psi / (rho*3);
-                du.z = du.z*psi / (rho*3);
-            }
-            const Velocity shifted = {u.x+du.x, u.y+du.y, u.z+du.z};
-            equilibrium_polynomial(u, eq);
-            equilibrium_polynomial(shifted, shiftedEq);
-            #pragma unroll
-            for (int q = 0; q < 19; ++q) {
-                const LBE_T mass = weight(q)*rho;
-                const LBE_T relaxed = f[q] + (mass*eq[q] - f[q])*omega;
-                dst.f[q][i] = relaxed + mass*(shiftedEq[q] - eq[q]);
-            }
+            relax<Walls>(dst,i,f,rho,u,psi,du,omega,gx,gy);
         }
     }
+}
+
+// Cover all physical Z planes of a thin domain. The outer XY ring
+// supplies the local stencil, so only the interior writes populations.
+template<bool Walls, int X, int Y, int Z>
+__global__ void tile(Grid g, Populations src, Populations dst, Fields out, LBE_T omega,
+                     LBE_T temperature, LBE_T gx, LBE_T gy, bool first) {
+    constexpr int plane = X*Y;
+    __shared__ LBE_T potentialTile[plane*Z], wallDensity[Walls ? plane : 1];
+    const int tx = threadIdx.x, ty = threadIdx.y, tz = threadIdx.z;
+    const int j = tx + X*ty + plane*tz;
+    const int px = blockIdx.x*(X-2) + tx;
+    const int py = int(blockIdx.y*(Y-2) + ty) - (Walls ? 1 : 0);
+    const int x = px == 0 ? g.nx-2 : px >= g.nx-1 ? 1 : px;
+    const int y = Walls ? max(0,min(py,g.ny-1)) : (py == 0 ? g.ny-2 : py >= g.ny-1 ? 1 : py);
+    const int i = ((tz+1)*g.ny+y)*g.nx+x;
+    LBE_T f[19];
+    pull(src,i,offsets<Walls,Z==1>(g,x,y,tz+1,first,false),Walls && y==0,Walls && y==g.ny-1,f);
+    const LBE_T rho = density(f), psi = potential(rho,temperature);
+    potentialTile[j] = psi;
+    if (Walls) wallDensity[j] = rho;
+    __syncthreads();
+    if (tx==0 || tx==X-1 || ty==0 || ty==Y-1 || px>=g.nx-1 || py>=g.ny-(Walls ? 0 : 1)) return;
+
+    const Velocity u = velocity(f,rho);
+    store(out,i,rho,u);
+    if (Walls && (y==0 || y==g.ny-1)) {
+        const LBE_T adjacent = wallDensity[y==0 ? j+X : j-X];
+        #pragma unroll
+        for (int q = 0; q < 19; ++q) dst.f[q][i] = weight(q)*adjacent;
+        return;
+    }
+    const Offsets d = {-1,1,-X,X, tz==0 ? (Z-1)*plane : -plane, tz==Z-1 ? (1-Z)*plane : plane};
+    relax<Walls>(dst,i,f,rho,u,psi,gradient(potentialTile+j,d),omega,gx,gy);
 }
 
 } // namespace phase

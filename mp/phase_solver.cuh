@@ -136,7 +136,20 @@ public:
             check(cudaSetDevice(s->device), "select timing GPU");
             check(cudaEventRecord(s->start,s->stream), "record batch start");
         }
+        constexpr int X = Walls ? 32 : 16, Y = Walls ? 8 : 6, Z = Walls ? 1 : 6;
+        const int rows = domain.ny - (Walls ? 0 : 2);
+        const int tilesY = (rows+Y-3)/(Y-2);
         for (int i = 0; i < steps; ++i) {
+            if (!splitZ && domain.nz == Z+2 && tilesY <= 65535) {
+                Slab& s = *slabs.front();
+                const dim3 grid((domain.nx-2+X-3)/(X-2),tilesY);
+                tile<Walls,X,Y,Z><<<grid,dim3(X,Y,Z),0,s.stream>>>(
+                    s.grid,s.banks[bank],s.banks[bank^1],s.fields,omega,temperature,gx,gy,first);
+                check(cudaGetLastError(), "launch D3Q19 tile");
+                bank ^= 1;
+                first = false;
+                continue;
+            }
             for (const auto& s : slabs) {
                 if (splitZ) check(cudaSetDevice(s->device), "select moments GPU");
                 if (flat) launch_moments<true>(*s,temperature,splitZ);
