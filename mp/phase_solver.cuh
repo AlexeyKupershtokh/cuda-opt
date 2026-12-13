@@ -73,6 +73,8 @@ inline void copy_face(Slab& dst, T* to, const Slab& src, const T* from, bool low
 template<bool Walls>
 class Solver {
 public:
+    ~Solver() { unpin(); }
+
     void reset(int nx, int ny, int nz, const MP_Parallel& parallel) {
         if (nx < 3 || ny < 3 || nz < 3 || size_t(nx)*ny > size_t(INT_MAX)/nz)
             throw MP_Exeption("Invalid D3Q19 dimensions including the ghost layers");
@@ -93,6 +95,7 @@ public:
             slabs.swap(next);
             domain = {nx,ny,nz};
         }
+        unpin();
         bank = 0;
         first = true;
         for (size_t rank = 0; rank < count; ++rank) {
@@ -147,20 +150,32 @@ public:
     }
 
     void download(h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux,
-                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz) const {
+                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz) {
         h_Array3d<LBE_T>* outputs[] = {&rho,&ux,&uy,&uz};
-        for (auto* h : outputs)
+        for (int n = 0; n < 4; ++n) {
+            auto* h = outputs[n];
             if (h->Nx != domain.nx || h->Ny != domain.ny || h->Nz != domain.nz)
                 h->resize(domain.nx,domain.ny,domain.nz);
+            if (!registered[n]) {
+                const size_t bytes = size_t(domain.nx)*domain.ny*domain.nz*sizeof(LBE_T);
+                const auto status = cudaHostRegister(h->p,bytes,cudaHostRegisterPortable);
+                if (status == cudaSuccess) registered[n] = h->p;
+                else if (status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported ||
+                         status == cudaErrorHostMemoryAlreadyRegistered) cudaGetLastError();
+                else check(status,"register phase output");
+            }
+        }
         const size_t plane = size_t(domain.nx)*domain.ny;
         for (const auto& s : slabs) {
             check(cudaSetDevice(s->device), "select output GPU");
             const LBE_T* src[] = {s->fields.rho,s->fields.ux,s->fields.uy,s->fields.uz};
             const size_t bytes = (s->grid.nz-2)*plane*sizeof(LBE_T);
             for (int n = 0; n < 4; ++n)
-                check(cudaMemcpy(outputs[n]->p+s->firstZ*plane,src[n]+plane,bytes,cudaMemcpyDeviceToHost),
+                check(cudaMemcpyAsync(outputs[n]->p+s->firstZ*plane,src[n]+plane,bytes,
+                                      cudaMemcpyDeviceToHost,s->stream),
                       "download D3Q19 field");
         }
+        wait_all();
         // The public h_Array3d includes all faces, edges and corners for the GUI and file output.
         for (auto* h : outputs) {
             for (int z = 1; z < domain.nz-1; ++z) {
@@ -186,6 +201,15 @@ private:
     std::vector<std::unique_ptr<Slab>> slabs;
     int bank = 0;
     bool first = true;
+
+    LBE_T* registered[4] = {};
+
+    void unpin() {
+        for (auto& p : registered) {
+            if (p) cudaHostUnregister(p);
+            p = nullptr;
+        }
+    }
 
     static dim3 blocks(Grid g) {
         return dim3((g.nx-2+31)/32, std::min((g.ny-(Walls ? 0 : 2)+3)/4,65535), std::min(g.nz-2,65535));
