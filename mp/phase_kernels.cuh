@@ -208,7 +208,7 @@ __global__ void collide(Grid g, Populations src, Populations dst, Fields fields,
 // supplies the local stencil, so only the interior writes populations.
 template<bool Walls, int X, int Y, int Z>
 __global__ void tile(Grid g, Populations src, Populations dst, Fields out, LBE_T omega,
-                     LBE_T temperature, LBE_T gx, LBE_T gy, bool first) {
+                     LBE_T temperature, LBE_T gx, LBE_T gy, bool first, bool snapshot) {
     constexpr int plane = X*Y;
     __shared__ LBE_T potentialTile[plane*Z], wallDensity[Walls ? plane : 1];
     const int tx = threadIdx.x, ty = threadIdx.y, tz = threadIdx.z;
@@ -227,7 +227,7 @@ __global__ void tile(Grid g, Populations src, Populations dst, Fields out, LBE_T
     if (tx==0 || tx==X-1 || ty==0 || ty==Y-1 || px>=g.nx-1 || py>=g.ny-(Walls ? 0 : 1)) return;
 
     const Velocity u = velocity(f,rho);
-    store(out,i,rho,u);
+    if (snapshot) store(out,i,rho,u);
     if (Walls && (y==0 || y==g.ny-1)) {
         const LBE_T adjacent = wallDensity[y==0 ? j+X : j-X];
         #pragma unroll

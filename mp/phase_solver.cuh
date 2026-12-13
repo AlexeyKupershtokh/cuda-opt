@@ -144,7 +144,7 @@ public:
                 Slab& s = *slabs.front();
                 const dim3 grid((domain.nx-2+X-3)/(X-2),tilesY);
                 tile<Walls,X,Y,Z><<<grid,dim3(X,Y,Z),0,s.stream>>>(
-                    s.grid,s.banks[bank],s.banks[bank^1],s.fields,omega,temperature,gx,gy,first);
+                    s.grid,s.banks[bank],s.banks[bank^1],s.fields,omega,temperature,gx,gy,first,i==steps-1);
                 check(cudaGetLastError(), "launch D3Q19 tile");
                 bank ^= 1;
                 first = false;
