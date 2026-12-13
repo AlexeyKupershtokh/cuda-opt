@@ -166,11 +166,11 @@ __global__ void collide(Grid g, Populations src, Populations dst, Fields fields,
             const Velocity shifted = {u.x+du.x, u.y+du.y, u.z+du.z};
             equilibrium_polynomial(u, eq);
             equilibrium_polynomial(shifted, shiftedEq);
+            const LBE_T delta = omega - 1;
             #pragma unroll
             for (int q = 0; q < 19; ++q) {
                 const LBE_T mass = weight(q)*rho;
-                const LBE_T relaxed = f[q] + (mass*eq[q] - f[q])*omega;
-                dst.f[q][i] = relaxed + mass*(shiftedEq[q] - eq[q]);
+                dst.f[q][i] = mass*(shiftedEq[q] + delta*eq[q]) - delta*f[q];
             }
         }
     }
