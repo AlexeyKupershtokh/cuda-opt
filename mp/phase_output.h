@@ -16,3 +16,8 @@ struct PhaseStats {
     double mass, rho_min, rho_max, speed_max;
 };
 extern "C" MP_EXPORT PhaseStats cuda_stats();
+
+// One callback per ten steps, numbered from one. Read selected host fields
+// in the callback. Do not reenter the solver or change parameters there.
+using PhaseVisitor = void (*)(int batch);
+extern "C" MP_EXPORT void cuda_run_batches(int count, unsigned mask, PhaseVisitor visit);

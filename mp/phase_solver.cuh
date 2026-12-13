@@ -25,6 +25,9 @@ struct Slab {
     Fields fields = {};
     LBE_T* populationStorage = nullptr;
     LBE_T* fieldStorage = nullptr;
+    Fields alternate = {};
+    LBE_T* extra = nullptr;
+    cudaStream_t copies = nullptr;
     PhaseStats* partials = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t start = nullptr, stop = nullptr;
@@ -50,8 +53,19 @@ struct Slab {
         fields = {fieldStorage, fieldStorage+sites, fieldStorage+2*sites, fieldStorage+3*sites, fieldStorage+4*sites};
     }
 
+    void prepare_overlap() {
+        check(cudaSetDevice(device), "select copy GPU");
+        if (!copies) check(cudaStreamCreateWithFlags(&copies,cudaStreamNonBlocking), "create copy stream");
+        if (extra) return;
+        const size_t n = size_t(grid.nx)*grid.ny*grid.nz;
+        check(cudaMalloc(&extra,4*n*sizeof(LBE_T)), "allocate alternate phase fields");
+        alternate = {extra,extra+n,extra+2*n,extra+3*n,fields.psi};
+    }
+
     ~Slab() {
         if (cudaSetDevice(device) != cudaSuccess) return;
+        if (copies) cudaStreamDestroy(copies);
+        if (extra) cudaFree(extra);
         if (stream) cudaStreamDestroy(stream);
         if (start) cudaEventDestroy(start);
         if (stop) cudaEventDestroy(stop);
@@ -174,13 +188,46 @@ public:
         return total;
     }
 
+    // advance() already waits for the batch stop event. Copy that snapshot
+    // while the following batch writes a different set of four fields.
+    void run(int count, unsigned mask, PhaseVisitor visit,
+             h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux, h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz,
+             void (*advance_batch)(unsigned)) {
+        if (count < 2 || slabs.size() != 1 || !(mask & PHASE_ALL)) {
+            for (int i = 0; i < count; ++i) {
+                advance_batch(mask);
+                if (visit) visit(i+1);
+            }
+            return;
+        }
+        Slab& s = *slabs.front();
+        s.prepare_overlap();
+        try {
+            advance_batch(0);
+            for (int i = 0; i < count; ++i) {
+                download(rho,ux,uy,uz,mask,s.copies);
+                if (i+1 < count) {
+                    std::swap(s.fields,s.alternate);
+                    advance_batch(0);
+                }
+                check(cudaStreamSynchronize(s.copies), "finish overlapped output");
+                fill_ghosts(rho,ux,uy,uz,mask);
+                if (visit) visit(i+1);
+            }
+        } catch (...) {
+            cudaStreamSynchronize(s.copies);
+            throw;
+        }
+    }
+
     void download(h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux,
-                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz, unsigned mask) {
+                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz, unsigned mask,
+                  cudaStream_t copies = nullptr) {
         if (!(mask & PHASE_ALL)) return;
         if (slabs.empty()) throw MP_Exeption("Call init before cuda_download");
         h_Array3d<LBE_T>* outputs[] = {&rho,&ux,&uy,&uz};
         for (int n = 0; n < 4; ++n) {
-            if (!(mask & (1u << n))) { outputs[n] = nullptr; continue; }
+            if (!(mask & (1u << n))) continue;
             auto* h = outputs[n];
             if (h->Nx != domain.nx || h->Ny != domain.ny || h->Nz != domain.nz)
                 h->resize(domain.nx,domain.ny,domain.nz);
@@ -199,16 +246,26 @@ public:
             const LBE_T* src[] = {s->fields.rho,s->fields.ux,s->fields.uy,s->fields.uz};
             const size_t bytes = (s->grid.nz-2)*plane*sizeof(LBE_T);
             for (int n = 0; n < 4; ++n) {
-                if (!outputs[n]) continue;
+                if (!(mask & (1u << n))) continue;
                 check(cudaMemcpyAsync(outputs[n]->p+s->firstZ*plane,src[n]+plane,bytes,
-                                      cudaMemcpyDeviceToHost,s->stream),
+                                      cudaMemcpyDeviceToHost,copies ? copies : s->stream),
                       "download D3Q19 field");
             }
         }
+        if (copies) return;
         wait_all();
+        fill_ghosts(rho,ux,uy,uz,mask);
+    }
+
+private:
+    void fill_ghosts(h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux,
+                     h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz, unsigned mask) const {
+        const size_t plane = size_t(domain.nx)*domain.ny;
+        h_Array3d<LBE_T>* outputs[] = {&rho,&ux,&uy,&uz};
         // The public h_Array3d includes all faces, edges and corners for the GUI and file output.
-        for (auto* h : outputs) {
-            if (!h) continue;
+        for (int n = 0; n < 4; ++n) {
+            if (!(mask & (1u << n))) continue;
+            auto* h = outputs[n];
             for (int z = 1; z < domain.nz-1; ++z) {
                 LBE_T* layer = h->p+z*plane;
                 if (!Walls) {
@@ -226,7 +283,6 @@ public:
         }
     }
 
-private:
     friend struct SolverProbe;
     Grid domain = {};
     std::vector<std::unique_ptr<Slab>> slabs;
