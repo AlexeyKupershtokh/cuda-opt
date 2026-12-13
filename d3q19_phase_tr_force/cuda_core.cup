@@ -20,9 +20,25 @@ void init() {
     solver.reset(Nx,Ny,Nz,MP_parallel);
 }
 
-void cuda_calc() {
+PhaseStats cuda_stats() {
+    return solver.stats();
+}
+
+void cuda_download(unsigned mask) {
+    solver.download(rho,ux,uy,uz,mask);
+}
+
+void cuda_calc_fields(unsigned mask) {
     const int steps = 10;
     const float ms = solver.advance(steps,tau,T,gx,gy);
     LBE_elapsedTime = phase::legacy_ticks(ms,Nx,Ny,Nz,steps);
-    solver.download(rho,ux,uy,uz);
+    cuda_download(mask);
+}
+
+void cuda_calc() {
+    cuda_calc_fields(PHASE_ALL);
+}
+
+void cuda_run_batches(int count, unsigned mask, PhaseVisitor visit) {
+    solver.run(count,mask,visit,rho,ux,uy,uz,cuda_calc_fields);
 }

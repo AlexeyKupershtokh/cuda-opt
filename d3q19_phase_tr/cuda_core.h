@@ -1,7 +1,7 @@
 #ifndef CUDA_CORE_H_
 #define CUDA_CORE_H_
 
-#include <mp/mp.h>
+#include <mp/phase_output.h>
 #include <mp/lb3d.h>
 #include <mp/h_array3d.h>
 

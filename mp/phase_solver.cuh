@@ -1,10 +1,12 @@
 #pragma once
 
-#include <mp/mp.h>
+#include <mp/phase_output.h>
 #include <mp/h_array3d.h>
 #include <mp/phase_kernels.cuh>
+#include <mp/phase_stats.cuh>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -23,6 +25,10 @@ struct Slab {
     Fields fields = {};
     LBE_T* populationStorage = nullptr;
     LBE_T* fieldStorage = nullptr;
+    Fields alternate = {};
+    LBE_T* extra = nullptr;
+    cudaStream_t copies = nullptr;
+    PhaseStats* partials = nullptr;
     cudaStream_t stream = nullptr;
     cudaEvent_t start = nullptr, stop = nullptr;
 
@@ -47,13 +53,25 @@ struct Slab {
         fields = {fieldStorage, fieldStorage+sites, fieldStorage+2*sites, fieldStorage+3*sites, fieldStorage+4*sites};
     }
 
+    void prepare_overlap() {
+        check(cudaSetDevice(device), "select copy GPU");
+        if (!copies) check(cudaStreamCreateWithFlags(&copies,cudaStreamNonBlocking), "create copy stream");
+        if (extra) return;
+        const size_t n = size_t(grid.nx)*grid.ny*grid.nz;
+        check(cudaMalloc(&extra,4*n*sizeof(LBE_T)), "allocate alternate phase fields");
+        alternate = {extra,extra+n,extra+2*n,extra+3*n,fields.psi};
+    }
+
     ~Slab() {
         if (cudaSetDevice(device) != cudaSuccess) return;
+        if (copies) cudaStreamDestroy(copies);
+        if (extra) cudaFree(extra);
         if (stream) cudaStreamDestroy(stream);
         if (start) cudaEventDestroy(start);
         if (stop) cudaEventDestroy(stop);
         if (populationStorage) cudaFree(populationStorage);
         if (fieldStorage) cudaFree(fieldStorage);
+        if (partials) cudaFree(partials);
     }
 };
 
@@ -73,6 +91,8 @@ inline void copy_face(Slab& dst, T* to, const Slab& src, const T* from, bool low
 template<bool Walls>
 class Solver {
 public:
+    ~Solver() { unpin(); }
+
     void reset(int nx, int ny, int nz, const MP_Parallel& parallel) {
         if (nx < 3 || ny < 3 || nz < 3 || size_t(nx)*ny > size_t(INT_MAX)/nz)
             throw MP_Exeption("Invalid D3Q19 dimensions including the ghost layers");
@@ -93,6 +113,7 @@ public:
             slabs.swap(next);
             domain = {nx,ny,nz};
         }
+        unpin();
         bank = 0;
         first = true;
         for (size_t rank = 0; rank < count; ++rank) {
@@ -146,23 +167,105 @@ public:
         return elapsed;
     }
 
+    PhaseStats stats() {
+        if (slabs.empty()) throw MP_Exeption("Call init before cuda_stats");
+        PhaseStats total = empty_stats();
+        for (auto& s : slabs) {
+            check(cudaSetDevice(s->device), "select statistics GPU");
+            if (!s->partials)
+                check(cudaMalloc(&s->partials,statsBlock*sizeof(PhaseStats)), "allocate statistics");
+            reduce_stats<Walls,false><<<statsBlock,statsBlock,0,s->stream>>>(s->grid,s->fields,s->partials);
+            check(cudaGetLastError(), "reduce phase fields");
+            reduce_stats<Walls,true><<<1,statsBlock,0,s->stream>>>(s->grid,s->fields,s->partials);
+            check(cudaGetLastError(), "reduce block statistics");
+            PhaseStats part;
+            check(cudaMemcpyAsync(&part,s->partials,sizeof(part),cudaMemcpyDeviceToHost,s->stream),
+                  "read phase statistics");
+            check(cudaStreamSynchronize(s->stream), "complete statistics");
+            total = CombineStats{}(total,part);
+        }
+        total.speed_max = std::sqrt(total.speed_max);
+        return total;
+    }
+
+    // advance() already waits for the batch stop event. Copy that snapshot
+    // while the following batch writes a different set of four fields.
+    void run(int count, unsigned mask, PhaseVisitor visit,
+             h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux, h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz,
+             void (*advance_batch)(unsigned)) {
+        if (count < 2 || slabs.size() != 1 || !(mask & PHASE_ALL)) {
+            for (int i = 0; i < count; ++i) {
+                advance_batch(mask);
+                if (visit) visit(i+1);
+            }
+            return;
+        }
+        Slab& s = *slabs.front();
+        s.prepare_overlap();
+        try {
+            advance_batch(0);
+            for (int i = 0; i < count; ++i) {
+                download(rho,ux,uy,uz,mask,s.copies);
+                if (i+1 < count) {
+                    std::swap(s.fields,s.alternate);
+                    advance_batch(0);
+                }
+                check(cudaStreamSynchronize(s.copies), "finish overlapped output");
+                fill_ghosts(rho,ux,uy,uz,mask);
+                if (visit) visit(i+1);
+            }
+        } catch (...) {
+            cudaStreamSynchronize(s.copies);
+            throw;
+        }
+    }
+
     void download(h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux,
-                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz) const {
+                  h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz, unsigned mask,
+                  cudaStream_t copies = nullptr) {
+        if (!(mask & PHASE_ALL)) return;
+        if (slabs.empty()) throw MP_Exeption("Call init before cuda_download");
         h_Array3d<LBE_T>* outputs[] = {&rho,&ux,&uy,&uz};
-        for (auto* h : outputs)
+        for (int n = 0; n < 4; ++n) {
+            if (!(mask & (1u << n))) continue;
+            auto* h = outputs[n];
             if (h->Nx != domain.nx || h->Ny != domain.ny || h->Nz != domain.nz)
                 h->resize(domain.nx,domain.ny,domain.nz);
+            if (!registered[n]) {
+                const size_t bytes = size_t(domain.nx)*domain.ny*domain.nz*sizeof(LBE_T);
+                const auto status = cudaHostRegister(h->p,bytes,cudaHostRegisterPortable);
+                if (status == cudaSuccess) registered[n] = h->p;
+                else if (status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported ||
+                         status == cudaErrorHostMemoryAlreadyRegistered) cudaGetLastError();
+                else check(status,"register phase output");
+            }
+        }
         const size_t plane = size_t(domain.nx)*domain.ny;
         for (const auto& s : slabs) {
             check(cudaSetDevice(s->device), "select output GPU");
             const LBE_T* src[] = {s->fields.rho,s->fields.ux,s->fields.uy,s->fields.uz};
             const size_t bytes = (s->grid.nz-2)*plane*sizeof(LBE_T);
-            for (int n = 0; n < 4; ++n)
-                check(cudaMemcpy(outputs[n]->p+s->firstZ*plane,src[n]+plane,bytes,cudaMemcpyDeviceToHost),
+            for (int n = 0; n < 4; ++n) {
+                if (!(mask & (1u << n))) continue;
+                check(cudaMemcpyAsync(outputs[n]->p+s->firstZ*plane,src[n]+plane,bytes,
+                                      cudaMemcpyDeviceToHost,copies ? copies : s->stream),
                       "download D3Q19 field");
+            }
         }
+        if (copies) return;
+        wait_all();
+        fill_ghosts(rho,ux,uy,uz,mask);
+    }
+
+private:
+    void fill_ghosts(h_Array3d<LBE_T>& rho, h_Array3d<LBE_T>& ux,
+                     h_Array3d<LBE_T>& uy, h_Array3d<LBE_T>& uz, unsigned mask) const {
+        const size_t plane = size_t(domain.nx)*domain.ny;
+        h_Array3d<LBE_T>* outputs[] = {&rho,&ux,&uy,&uz};
         // The public h_Array3d includes all faces, edges and corners for the GUI and file output.
-        for (auto* h : outputs) {
+        for (int n = 0; n < 4; ++n) {
+            if (!(mask & (1u << n))) continue;
+            auto* h = outputs[n];
             for (int z = 1; z < domain.nz-1; ++z) {
                 LBE_T* layer = h->p+z*plane;
                 if (!Walls) {
@@ -180,12 +283,20 @@ public:
         }
     }
 
-private:
     friend struct SolverProbe;
     Grid domain = {};
     std::vector<std::unique_ptr<Slab>> slabs;
     int bank = 0;
     bool first = true;
+
+    LBE_T* registered[4] = {};
+
+    void unpin() {
+        for (auto& p : registered) {
+            if (p) cudaHostUnregister(p);
+            p = nullptr;
+        }
+    }
 
     static dim3 blocks(Grid g) {
         return dim3((g.nx-2+31)/32, std::min((g.ny-(Walls ? 0 : 2)+3)/4,65535), std::min(g.nz-2,65535));
